@@ -9,6 +9,8 @@ struct sleeplock;
 struct stat;
 struct superblock;
 
+#include "memstat.h"
+
 // bio.c
 void            binit(void);
 struct buf*     bread(uint, uint);
@@ -168,7 +170,12 @@ int             copyout(pagetable_t, uint64, char *, uint64);
 int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
-uint64          vmfault(pagetable_t, uint64, int);
+// vmfault access types: 0=read,1=write,2=exec
+uint64          vmfault(pagetable_t pagetable, uint64 va, int access_type);
+int             flags2perm(int);
+
+// memstat.c
+int             kmemstat(struct proc_mem_stat *info);
 
 // plic.c
 void            plicinit(void);

@@ -6,8 +6,10 @@
 #include "proc.h"
 #include "defs.h"
 #include "elf.h"
-
-static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
+#include "fs.h" // added for inode and file ops
+#include "stat.h" // for T_FILE constant
+#include "sleeplock.h"
+#include "file.h" // for struct inode definition
 
 // map ELF permissions to PTE permission bits.
 int flags2perm(int flags)
@@ -55,7 +57,13 @@ kexec(char *path, char **argv)
   if((pagetable = proc_pagetable(p)) == 0)
     goto bad;
 
-  // Load program into memory.
+  // Prepare for LAZY mapping: just record segments; do not map or load now.
+  p->nsegs = 0;
+  p->next_fifo_seq = 1;
+  p->npages_tracked = 0;
+  p->swapip = 0;
+  p->swap_used_count = 0;
+  memset(p->swap_used, 0, sizeof(p->swap_used));
   for(i=0, off=elf.phoff; i<elf.phnum; i++, off+=sizeof(ph)){
     if(readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph))
       goto bad;
@@ -67,25 +75,32 @@ kexec(char *path, char **argv)
       goto bad;
     if(ph.vaddr % PGSIZE != 0)
       goto bad;
-    uint64 sz1;
-    if((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz, flags2perm(ph.flags))) == 0)
-      goto bad;
-    sz = sz1;
-    if(loadseg(pagetable, ph.vaddr, ip, ph.off, ph.filesz) < 0)
-      goto bad;
+
+    if(p->nsegs < MAXSEGS){
+      p->segs[p->nsegs].va = ph.vaddr;
+      p->segs[p->nsegs].filesz = ph.filesz;
+      p->segs[p->nsegs].memsz = ph.memsz;
+      p->segs[p->nsegs].fileoff = ph.off;
+      p->segs[p->nsegs].perm = flags2perm(ph.flags);
+      p->nsegs++;
+    }
+    // Advance sz to cover the segment's end; pages will be faulted in on demand.
+    uint64 segend = ph.vaddr + ph.memsz;
+    if(segend > sz)
+      sz = segend;
   }
-  iunlockput(ip);
+
+  // Keep the exec inode open for on-demand LOADEXEC in vmfault().
+  iunlock(ip);
   end_op();
+  p->execip = ip; // save reference (released in kexit())
   ip = 0;
 
-  p = myproc();
-  uint64 oldsz = p->sz;
-
-  // Allocate some pages at the next page boundary.
-  // Make the first inaccessible as a stack guard.
-  // Use the rest as the user stack.
+  // Allocate stack pages only (guard + user stack)
   sz = PGROUNDUP(sz);
+  p->heap_start = sz; // record heap start for demand paging classification
   uint64 sz1;
+  // allocate stack pages eagerly (guard+stack) since stack faults logic limited
   if((sz1 = uvmalloc(pagetable, sz, sz + (USERSTACK+1)*PGSIZE, PTE_W)) == 0)
     goto bad;
   sz = sz1;
@@ -129,10 +144,20 @@ kexec(char *path, char **argv)
     
   // Commit to the user image.
   oldpagetable = p->pagetable;
+  uint64 oldsz = p->sz;
   p->pagetable = pagetable;
+  // Track full user size so uvmfree can unmap all resident pages on exit.
   p->sz = sz;
   p->trapframe->epc = elf.entry;  // initial program counter = main
   p->trapframe->sp = sp; // initial stack pointer
+  p->stackbase = stackbase;
+  p->stacktop = sp;
+  p->npages_tracked = 0;
+  p->next_fifo_seq = 1;
+  printf("[pid %d] INIT-LAZYMAP text=[0x%lx,0x%lx) data=[0x%lx,0x%lx) heap_start=0x%lx stack_top=0x%lx\n", p->pid,
+         (p->nsegs>0? p->segs[0].va:0L), (p->nsegs>0? p->segs[0].va + p->segs[0].memsz:0L),
+         (p->nsegs>1? p->segs[1].va:0L), (p->nsegs>1? p->segs[1].va + p->segs[1].memsz:0L),
+         p->heap_start, p->trapframe->sp);
   proc_freepagetable(oldpagetable, oldsz);
 
   return argc; // this ends up in a0, the first argument to main(argc, argv)
@@ -145,29 +170,4 @@ kexec(char *path, char **argv)
     end_op();
   }
   return -1;
-}
-
-// Load an ELF program segment into pagetable at virtual address va.
-// va must be page-aligned
-// and the pages from va to va+sz must already be mapped.
-// Returns 0 on success, -1 on failure.
-static int
-loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset, uint sz)
-{
-  uint i, n;
-  uint64 pa;
-
-  for(i = 0; i < sz; i += PGSIZE){
-    pa = walkaddr(pagetable, va + i);
-    if(pa == 0)
-      panic("loadseg: address should exist");
-    if(sz - i < PGSIZE)
-      n = sz - i;
-    else
-      n = PGSIZE;
-    if(readi(ip, 0, (uint64)pa, offset+i, n) != n)
-      return -1;
-  }
-  
-  return 0;
 }

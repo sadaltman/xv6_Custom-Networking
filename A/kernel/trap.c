@@ -68,21 +68,27 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
+  } else if((r_scause() == 15 || r_scause() == 13 || r_scause() == 12) &&
+            vmfault(p->pagetable, r_stval(), (r_scause()==12)?2: (r_scause()==15?1:0)) != 0) {
+    // page fault handled (load=13, store=15, instr=12)
   } else {
-    printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
-    printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+    // Non-spec debug removed; just kill the process on unexpected trap.
     setkilled(p);
   }
 
   if(killed(p))
     kexit(-1);
 
-  // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
-    yield();
+  // If timer interrupt or resched requested, yield now before prepare_return.
+  if(which_dev == 2 || mycpu()->need_resched){
+    // Avoid yielding if holding p->lock (prevents double-acquire) or process is killed.
+    if(!killed(p) && !holding(&p->lock)){
+      mycpu()->need_resched = 0;
+      yield();
+    } else {
+      mycpu()->need_resched = 0;
+    }
+  }
 
   prepare_return();
 
@@ -152,8 +158,10 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2 && myproc() != 0)
-    yield();
+  if(which_dev == 2 && myproc() != 0){
+    // only set flag
+    mycpu()->need_resched = 1;
+  }
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -170,6 +178,8 @@ clockintr()
     wakeup(&ticks);
     release(&tickslock);
   }
+
+  mycpu()->need_resched = 1; // request reschedule on all harts taking timer
 
   // ask for the next timer interrupt. this also clears
   // the interrupt request. 1000000 is about a tenth

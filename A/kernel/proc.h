@@ -24,6 +24,7 @@ struct cpu {
   struct context context;     // swtch() here to enter scheduler().
   int noff;                   // Depth of push_off() nesting.
   int intena;                 // Were interrupts enabled before push_off()?
+  int need_resched;           // Set by timer interrupt to request reschedule
 };
 
 extern struct cpu cpus[NCPU];
@@ -81,6 +82,27 @@ struct trapframe {
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+// Segment descriptor for demand paging.
+struct segdesc {
+  uint64 va;      // segment start virtual address (page aligned)
+  uint64 filesz;  // size in file
+  uint64 memsz;   // size in memory
+  uint64 fileoff; // offset in file
+  int perm;       // PTE permission bits (excludes PTE_U which will be added)
+};
+
+#define MAXSEGS 8
+
+struct pageinfo {
+  uint64 va;
+  int seq;
+  int state;    // 0=unmapped,1=resident,2=swapped
+  int dirty;    // 0/1
+  int swap_slot; // -1 if none
+};
+#define MAX_TRACKED_PAGES 2048
+#define MAX_SWAP_PAGES 1024
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -104,4 +126,21 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  // demand paging metadata
+  struct segdesc segs[MAXSEGS];
+  int nsegs;                   // number of prog segments
+  struct inode *execip;        // inode for the executable (kept open for demand paging)
+  int next_fifo_seq;           // next sequence number for resident ordering
+  struct pageinfo pages[MAX_TRACKED_PAGES];
+  int npages_tracked;
+  uint64 stackbase;            // base (lowest address) of stack region
+  uint64 stacktop;             // top (initial sp)
+  uint64 heap_start;           // first heap address (end of program segments)
+  int in_fault;                // reentrancy guard for vmfault logging
+
+  // swap management
+  struct inode *swapip;           // inode of per-process swap file
+  char swap_used[MAX_SWAP_PAGES]; // bitmap 0 free 1 used
+  int swap_used_count;            // number of used swap slots
 };

@@ -16,6 +16,9 @@ int nextpid = 1;
 struct spinlock pid_lock;
 
 extern void forkret(void);
+#include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
 static void freeproc(struct proc *p);
 
 extern char trampoline[]; // trampoline.S
@@ -124,6 +127,11 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  // demand paging fields
+  p->nsegs = 0;
+  p->execip = 0;
+  p->next_fifo_seq = 1;
+  p->npages_tracked = 0;
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -155,6 +163,12 @@ found:
 static void
 freeproc(struct proc *p)
 {
+  // Filesystem-related cleanup (execip/swapip) must NOT happen here,
+  // since freeproc() is invoked with p->lock held (e.g., from kwait()).
+  // Such cleanup may sleep and acquire unrelated locks, causing
+  // double-acquire/panic. Exec/swap inode cleanup is performed in kexit().
+  p->execip = 0;
+  p->swapip = 0;
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
@@ -287,6 +301,27 @@ kfork(void)
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
+  // Inherit demand-paging metadata so the child can fault-in correctly.
+  np->nsegs = p->nsegs;
+  for(i = 0; i < p->nsegs && i < MAXSEGS; i++){
+    np->segs[i] = p->segs[i];
+  }
+  np->heap_start = p->heap_start;
+  np->stackbase = p->stackbase;
+  np->stacktop = p->stacktop;
+  // Reset tracking for child's own residency order.
+  np->next_fifo_seq = 1;
+  np->npages_tracked = 0;
+  // Share the executable inode for lazy LOADEXEC in the child.
+  if(p->execip)
+    np->execip = idup(p->execip);
+  else
+    np->execip = 0;
+  // Initialize swap bookkeeping for child; a fresh swap file can be set up on exec.
+  np->swapip = 0;
+  np->swap_used_count = 0;
+  memset(np->swap_used, 0, sizeof(np->swap_used));
+
   pid = np->pid;
 
   release(&np->lock);
@@ -325,8 +360,75 @@ kexit(int status)
 {
   struct proc *p = myproc();
 
+#ifdef VERBOSE_EXIT_LOG
+  // Optional noisy logging of process exits; disabled by default.
+  printf("[pid %d] EXIT status=%d\n", p->pid, status);
+#endif
+
   if(p == initproc)
     panic("init exiting");
+
+  // Clean up demand-paging resources before taking any process locks.
+  // It's safe to perform filesystem operations here; we are not
+  // holding p->lock/wait_lock yet.
+  if(p->execip){
+    begin_op();
+    iput(p->execip);
+    end_op();
+    p->execip = 0;
+  }
+
+  if(p->swapip){
+    // Log cleanup count, then unlink the swap file
+    int freed = p->swap_used_count;
+    printf("[pid %d] SWAPCLEANUP freed_slots=%d\n", p->pid, freed);
+    // Derive filename /pgswpXXXXX to unlink it from fs tree
+    char fname[32];
+    int pidtmp = p->pid;
+    safestrcpy(fname, "/pgswp00000", sizeof(fname));
+    fname[11] = '\0';
+    for(int k = 0; k < 5; k++){
+      int d = pidtmp % 10; pidtmp /= 10; fname[10 - k] = '0' + d;
+    }
+    // Truncate and drop inode reference; then remove directory entry
+    begin_op();
+    ilock(p->swapip);
+    itrunc(p->swapip);
+    iunlockput(p->swapip);
+    p->swapip = 0;
+    // Remove the name from directory if exists
+    char name[DIRSIZ];
+    struct inode *dp = nameiparent(fname, name);
+    if(dp){
+      ilock(dp);
+      uint off;
+      struct inode *ip = dirlookup(dp, name, &off);
+      if(ip){
+        ilock(ip);
+        if(ip->nlink < 1)
+          panic("swap unlink: nlink < 1");
+        struct dirent de;
+        memset(&de, 0, sizeof(de));
+        if(writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+          panic("swap unlink: writei");
+        iunlockput(dp);
+        ip->nlink--;
+        iupdate(ip);
+        iunlockput(ip);
+      } else {
+        iunlockput(dp);
+      }
+    }
+    end_op();
+  }
+
+  // Clear per-page bookkeeping (including swap slots) proactively.
+  extern void clear_all_pageinfo(struct proc*);
+  clear_all_pageinfo(p);
+
+  // Reclaim empty intermediate page tables before freeing the pagetable.
+  extern void vm_reclaim_empty_pagetables(pagetable_t);
+  vm_reclaim_empty_pagetables(p->pagetable);
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
@@ -354,6 +456,9 @@ kexit(int status)
 
   p->xstate = status;
   p->state = ZOMBIE;
+
+  // Hint for debug: parent will be woken up shortly by wakeup() above.
+  // printf("[pid %d] ZOMBIE\n", p->pid);
 
   release(&wait_lock);
 
@@ -405,7 +510,9 @@ kwait(uint64 addr)
       release(&wait_lock);
       return -1;
     }
-    
+    // For debugging: indicate that we're going to sleep waiting for children.
+    // printf("[pid %d] WAIT sleeping for child\n", p->pid);
+
     // Wait for a child to exit.
     sleep(p, &wait_lock);  //DOC: wait-sleep
   }
@@ -428,11 +535,9 @@ scheduler(void)
   for(;;){
     // The most recent process to run may have had interrupts
     // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
+    // processes are waiting. Keep interrupts enabled so that
+    // timer and device interrupts can wake the CPU from wfi.
     intr_on();
-    intr_off();
 
     int found = 0;
     for(p = proc; p < &proc[NPROC]; p++) {
@@ -454,6 +559,8 @@ scheduler(void)
     }
     if(found == 0) {
       // nothing to run; stop running on this core until an interrupt.
+      // ensure interrupts are enabled so wfi will wake on interrupt.
+      intr_on();
       asm volatile("wfi");
     }
   }
@@ -571,7 +678,6 @@ void
 wakeup(void *chan)
 {
   struct proc *p;
-
   for(p = proc; p < &proc[NPROC]; p++) {
     if(p != myproc()){
       acquire(&p->lock);

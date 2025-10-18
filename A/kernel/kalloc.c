@@ -23,6 +23,8 @@ struct {
   struct run *freelist;
 } kmem;
 
+// No artificial accounting; freelist alone determines availability.
+
 void
 kinit()
 {
@@ -71,9 +73,12 @@ kalloc(void)
   struct run *r;
 
   acquire(&kmem.lock);
-  r = kmem.freelist;
-  if(r)
+  if(kmem.freelist == 0)
+    r = 0;
+  else {
+    r = kmem.freelist;
     kmem.freelist = r->next;
+  }
   release(&kmem.lock);
 
   if(r)

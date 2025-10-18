@@ -6,6 +6,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "memstat.h"
 
 uint64
 sys_exit(void)
@@ -40,10 +41,12 @@ uint64
 sys_sbrk(void)
 {
   uint64 addr;
-  int t;
+  int t = SBRK_EAGER; // default to eager allocation when not specified
   int n;
 
   argint(0, &n);
+  // Second argument controls eager/lazy; keep default if caller passes nothing.
+  // In this codebase argint doesn't return a status, so just read it.
   argint(1, &t);
   addr = myproc()->sz;
 
@@ -104,4 +107,17 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_memstat(void)
+{
+  uint64 uaddr;
+  struct proc_mem_stat kinfo;
+  argaddr(0, &uaddr);
+  if(kmemstat(&kinfo) < 0)
+    return -1;
+  if(copyout(myproc()->pagetable, uaddr, (char *)&kinfo, sizeof(kinfo)) < 0)
+    return -1;
+  return 0;
 }

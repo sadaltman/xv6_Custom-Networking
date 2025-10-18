@@ -4,6 +4,8 @@
 #include "kernel/riscv.h"
 #include "kernel/vm.h"
 #include "user/user.h"
+#include "kernel/syscall.h"
+#include "memstat.h"
 
 //
 // wrapper so that it's OK if main() does not call exit().
