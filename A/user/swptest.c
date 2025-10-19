@@ -8,7 +8,7 @@ int
 main(int argc, char **argv)
 {
   // Default below max swap slots to avoid forced kill so we see the final print
-  int pages = 900;
+  int pages = 2048;
   int step = 1;
   if(argc > 1){
     int p = atoi(argv[1]);

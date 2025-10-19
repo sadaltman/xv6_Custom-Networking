@@ -543,6 +543,18 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   }
 }
 
+// Page replacement algorithm selection
+// PAGE_REPL_ALGO: 0=FIFO (default), 1=LIFO
+#ifndef PAGE_REPL_ALGO
+#define PAGE_REPL_ALGO 0
+#endif
+
+static inline const char*
+algo_str(void)
+{
+  return (PAGE_REPL_ALGO==1) ? "LIFO" : "FIFO";
+}
+
 int
 ismapped(pagetable_t pagetable, uint64 va)
 {
@@ -556,9 +568,8 @@ ismapped(pagetable_t pagetable, uint64 va)
   return 0;
 }
 
-static int find_victim(struct proc *p, int *index_out){
-  // First pass: prefer the oldest clean resident page so it can be discarded
-  // without consuming a swap slot. This reduces swap pressure.
+// FIFO victim selection: prefer the oldest clean page, then oldest overall.
+static int find_victim_fifo(struct proc *p, int *index_out){
   int best_clean_idx = -1;
   int best_clean_seq = 0x7fffffff;
   for(int i=0;i<p->npages_tracked;i++){
@@ -571,7 +582,6 @@ static int find_victim(struct proc *p, int *index_out){
   }
   if(best_clean_idx >= 0){ *index_out = best_clean_idx; return 1; }
 
-  // Fallback: oldest resident page regardless of dirty state.
   int best_idx = -1;
   int best_seq = 0x7fffffff;
   for(int i=0;i<p->npages_tracked;i++){
@@ -584,6 +594,42 @@ static int find_victim(struct proc *p, int *index_out){
   }
   if(best_idx >=0){ *index_out = best_idx; return 1; }
   return 0;
+}
+
+// LIFO victim selection: prefer the newest clean page, then newest overall.
+static int find_victim_lifo(struct proc *p, int *index_out){
+  int best_clean_idx = -1;
+  int best_clean_seq = -1;
+  for(int i=0;i<p->npages_tracked;i++){
+    if(p->pages[i].state == 1 && p->pages[i].dirty == 0){
+      if(p->pages[i].seq > best_clean_seq){
+        best_clean_seq = p->pages[i].seq;
+        best_clean_idx = i;
+      }
+    }
+  }
+  if(best_clean_idx >= 0){ *index_out = best_clean_idx; return 1; }
+
+  int best_idx = -1;
+  int best_seq = -1;
+  for(int i=0;i<p->npages_tracked;i++){
+    if(p->pages[i].state == 1){
+      if(p->pages[i].seq > best_seq){
+        best_seq = p->pages[i].seq;
+        best_idx = i;
+      }
+    }
+  }
+  if(best_idx >=0){ *index_out = best_idx; return 1; }
+  return 0;
+}
+
+static int find_victim(struct proc *p, int *index_out){
+  if(PAGE_REPL_ALGO==1){
+    return find_victim_lifo(p, index_out);
+  } else {
+    return find_victim_fifo(p, index_out);
+  }
 }
 
 static int alloc_swap_slot(struct proc *p){
@@ -803,7 +849,7 @@ vmfault(pagetable_t pagetable, uint64 va, int access_type)
     if(!memfull_logged){ printf("[pid %d] MEMFULL\n", p->pid); memfull_logged=1; }
   int victim_idx; if(!find_victim(p, &victim_idx)){ printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, va, access); if(!nested) p->in_fault=0; return 0; }
     struct pageinfo *victim = &p->pages[victim_idx];
-  DP_PRINT("[pid %d] VICTIM va=0x%lx seq=%d algo=FIFO\n", p->pid, victim->va, victim->seq);
+  DP_PRINT("[pid %d] VICTIM va=0x%lx seq=%d algo=%s\n", p->pid, victim->va, victim->seq, algo_str());
     if(swapout_page(p, victim_idx) < 0){ if(!nested) p->in_fault=0; return 0; }
   }
 
@@ -812,7 +858,7 @@ vmfault(pagetable_t pagetable, uint64 va, int access_type)
     if(!memfull_logged){ printf("[pid %d] MEMFULL\n", p->pid); memfull_logged=1; }
   int victim_idx; if(!find_victim(p, &victim_idx)){ printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, va, access); if(!nested) p->in_fault=0; return 0; }
     struct pageinfo *victim = &p->pages[victim_idx];
-  DP_PRINT("[pid %d] VICTIM va=0x%lx seq=%d algo=FIFO\n", p->pid, victim->va, victim->seq);
+  DP_PRINT("[pid %d] VICTIM va=0x%lx seq=%d algo=%s\n", p->pid, victim->va, victim->seq, algo_str());
     if(swapout_page(p, victim_idx) < 0){ if(!nested) p->in_fault=0; return 0; }
   }
   memset((void*)mem, 0, PGSIZE);
@@ -860,14 +906,14 @@ vmfault(pagetable_t pagetable, uint64 va, int access_type)
     if(!memfull_logged){ printf("[pid %d] MEMFULL\n", p->pid); memfull_logged=1; }
   int victim_idx; if(!find_victim(p, &victim_idx)){ kfree((void*)mem); printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, va, access); if(!nested) p->in_fault=0; return 0; }
     struct pageinfo *victim = &p->pages[victim_idx];
-    printf("[pid %d] VICTIM va=0x%lx seq=%d algo=FIFO\n", p->pid, victim->va, victim->seq);
+  printf("[pid %d] VICTIM va=0x%lx seq=%d algo=%s\n", p->pid, victim->va, victim->seq, algo_str());
     if(swapout_page(p, victim_idx) < 0){ kfree((void*)mem); if(!nested) p->in_fault=0; return 0; }
     // ensure PT path exists now
     while(walk(pagetable, va, 1) == 0){
       if(!memfull_logged){ printf("[pid %d] MEMFULL\n", p->pid); memfull_logged=1; }
   if(!find_victim(p, &victim_idx)){ kfree((void*)mem); printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, va, access); if(!nested) p->in_fault=0; return 0; }
       victim = &p->pages[victim_idx];
-      printf("[pid %d] VICTIM va=0x%lx seq=%d algo=FIFO\n", p->pid, victim->va, victim->seq);
+  printf("[pid %d] VICTIM va=0x%lx seq=%d algo=%s\n", p->pid, victim->va, victim->seq, algo_str());
       if(swapout_page(p, victim_idx) < 0){ kfree((void*)mem); if(!nested) p->in_fault=0; return 0; }
     }
   }
